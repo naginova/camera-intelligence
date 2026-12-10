@@ -1,0 +1,32 @@
+{
+  "name": "camera-intelligence",
+  "version": "1.0.0",
+  "description": "Multi-camera RTSP monitoring console with person and fire detection",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "fetch-model": "node scripts/fetch-model.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/janey518/camera-intelligence.git"
+  },
+  "license": "UNLICENSED",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/janey518/camera-intelligence/issues"
+  },
+  "homepage": "https://github.com/janey518/camera-intelligence#readme",
+  "dependencies": {
+    "@tensorflow-models/coco-ssd": "^2.2.3",
+    "@tensorflow/tfjs": "^4.22.0",
+    "express": "^5.3.0",
+    "ffmpeg-static": "^5.3.0",
+    "ws": "^8.23.2"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "private": true
+}
