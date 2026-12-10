@@ -46,6 +46,10 @@ const state = {
   search: '',
   results: new Map(),
   events: [],
+  recordings: [], // newest first, from the server
+  serverSettings: {
+    recording: { mode: 'auto', durationMinutes: 5, triggerPerson: true, triggerFire: true, retentionDays: 30 },
+  },
 };
 
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -101,6 +105,7 @@ const grid = new VideoGrid(els.grid, {
   onSelect: (id) => setActive(id),
   onToggleFocus: (id) => toggleFocus(id),
   onAcknowledge: (id) => acknowledge(id),
+  onToggleRecord: (id) => toggleRecording(id),
   getFrame: (id) => frames.get(id),
   getResult: (id) => state.results.get(id),
 });
@@ -149,6 +154,22 @@ const live = new LiveConnection({
 function handleServerMessage(message) {
   if (message.type === 'cameras') {
     setCameras(message.cameras);
+  } else if (message.type === 'settings') {
+    state.serverSettings = message.settings;
+    renderRecordingState();
+  } else if (message.type === 'recordings') {
+    state.recordings = message.recordings;
+    renderRecordingState();
+  } else if (message.type === 'recording') {
+    const previous = state.recordings.find((r) => r.id === message.recording.id);
+    upsertRecording(message.recording);
+    if (previous?.status === 'recording' && message.recording.status === 'failed') {
+      toast(`Recording failed for "${message.recording.cameraName}": ${message.recording.error}`, 'error', 6000);
+    }
+    renderRecordingState();
+  } else if (message.type === 'recordingRemoved') {
+    state.recordings = state.recordings.filter((r) => r.id !== message.id);
+    renderRecordingState();
   } else if (message.type === 'status') {
     const camera = cameraById(message.id);
     if (!camera) return;
@@ -234,6 +255,7 @@ function handleAlertStart(track) {
   lastAlarmAt = Date.now();
   notifyDesktop(event);
   renderAlertState();
+  autoRecord(track.cameraId, track.type, event);
 }
 
 function handleAlertEnd(track) {
@@ -270,6 +292,234 @@ function alarmTick() {
   alarm.play(pending.some((t) => t.type === 'fire') ? 'fire' : 'person');
   lastAlarmAt = Date.now();
 }
+
+// ---------------------------------------------------------------------------
+// Recording
+// ---------------------------------------------------------------------------
+const AUTO_RETRY_MS = 15000;
+const lastAutoAttempt = new Map(); // cameraId -> timestamp
+
+function activeRecording(cameraId) {
+  return state.recordings.find((r) => r.cameraId === cameraId && r.status === 'recording') || null;
+}
+
+function upsertRecording(recording) {
+  const index = state.recordings.findIndex((r) => r.id === recording.id);
+  if (index === -1) state.recordings.unshift(recording);
+  else state.recordings[index] = recording;
+  state.recordings.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+}
+
+function autoRecordEnabled(trigger) {
+  const rec = state.serverSettings.recording;
+  return rec.mode === 'auto' && ((trigger === 'person' && rec.triggerPerson) || (trigger === 'fire' && rec.triggerFire));
+}
+
+/** Starts an automatic recording for a detection (the server ignores duplicates). */
+async function autoRecord(cameraId, trigger, event) {
+  if (!autoRecordEnabled(trigger)) return;
+  const running = activeRecording(cameraId);
+  if (running) {
+    if (event && !event.recordingId) event.recordingId = running.id;
+    return;
+  }
+  lastAutoAttempt.set(cameraId, Date.now());
+  try {
+    const result = await api.startRecording(cameraId, trigger);
+    if (!result.recording) return;
+    upsertRecording(result.recording);
+    if (event && !event.recordingId) event.recordingId = result.recording.id;
+    renderRecordingState();
+  } catch (err) {
+    console.warn('Automatic recording could not start', err);
+  }
+}
+
+/** Keeps recording while an alert stays active beyond one clip. */
+function autoRecordTick() {
+  const now = Date.now();
+  for (const track of alerts.tracks.values()) {
+    if (!track.active || activeRecording(track.cameraId)) continue;
+    if (now - (lastAutoAttempt.get(track.cameraId) ?? 0) < AUTO_RETRY_MS) continue;
+    const event = state.events.find((e) => e.id === track.eventId);
+    autoRecord(track.cameraId, track.type, event);
+  }
+}
+
+async function toggleRecording(cameraId) {
+  const camera = cameraById(cameraId);
+  if (!camera) return;
+  const running = activeRecording(cameraId);
+  try {
+    if (running) {
+      toast(`Stopping recording on "${camera.name}"…`);
+      await api.stopRecording(running.id);
+      toast(`Recording saved for "${camera.name}".`, 'success');
+    } else {
+      const result = await api.startRecording(cameraId, 'manual');
+      upsertRecording(result.recording);
+      toast(result.alreadyRecording
+        ? `"${camera.name}" is already recording.`
+        : `Recording started on "${camera.name}" (${state.serverSettings.recording.durationMinutes} min).`, 'success');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+  renderRecordingState();
+}
+
+function formatBytes(bytes) {
+  if (!bytes) return '0 MB';
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+
+function formatDateTime(value) {
+  return new Date(value).toLocaleString([], {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+}
+
+function recordingTiming(rec) {
+  if (rec.status === 'recording') {
+    return `${formatDuration(Date.now() - Date.parse(rec.startedAt))} / ${formatDuration(rec.plannedDurationSec * 1000)}`;
+  }
+  return formatDuration(Date.parse(rec.endedAt || rec.startedAt) - Date.parse(rec.startedAt));
+}
+
+const TRIGGER_LABEL = { fire: 'Fire', person: 'Person', manual: 'Manual' };
+
+function renderRecordings() {
+  const list = state.recordings;
+  const total = list.reduce((sum, r) => sum + (r.size || 0), 0);
+  $('#recordingCount').textContent = list.length;
+  $('#recSummary').textContent = list.length ? `${list.length} clip${list.length === 1 ? '' : 's'} · ${formatBytes(total)}` : '';
+  $('#recordingEmpty').hidden = list.length > 0;
+
+  $('#recordingList').innerHTML = list.map((r) => {
+    const live = r.status === 'recording';
+    const playable = r.status === 'completed' || r.status === 'interrupted';
+    const statusTag = live
+      ? '<span class="tag tag-live">Recording</span>'
+      : r.status === 'failed' ? '<span class="tag tag-failed">Failed</span>'
+        : r.status === 'interrupted' ? '<span class="tag">Interrupted</span>' : '';
+    return `
+      <li class="recording ${live ? 'is-recording' : ''}" data-id="${r.id}">
+        <div class="recording-icon ${r.trigger}">${icon(r.trigger === 'manual' ? 'film' : r.trigger)}</div>
+        <div class="recording-body">
+          <div class="recording-title">
+            <span>${escapeHtml(r.cameraName)}</span>
+            <span class="tag tag-${r.trigger}">${TRIGGER_LABEL[r.trigger] || r.trigger}</span>
+            ${statusTag}
+          </div>
+          <div class="recording-meta">${formatDateTime(r.startedAt)}</div>
+          <div class="recording-meta" data-timing="${r.id}">${recordingTiming(r)}${r.size ? ` · ${formatBytes(r.size)}` : ''}</div>
+          ${r.status === 'failed' && r.error ? `<div class="recording-error">${escapeHtml(r.error)}</div>` : ''}
+          <div class="recording-actions">
+            ${live ? `<button class="btn btn-danger" type="button" data-rec-action="stop">${icon('stop')}Stop</button>` : ''}
+            ${playable ? `<button class="btn btn-secondary" type="button" data-rec-action="play">${icon('play')}Play</button>
+              <a class="btn btn-secondary" href="/api/recordings/${encodeURIComponent(r.id)}/download">${icon('download')}Download</a>` : ''}
+            ${live ? '' : `<button class="btn btn-ghost" type="button" data-rec-action="delete" title="Delete recording">${icon('trash')}Delete</button>`}
+          </div>
+        </div>
+      </li>`;
+  }).join('');
+}
+
+/** Updates elapsed times of running recordings without rebuilding the list. */
+function updateLiveRecordingTimes() {
+  for (const r of state.recordings) {
+    if (r.status !== 'recording') continue;
+    const el = document.querySelector(`[data-timing="${r.id}"]`);
+    if (el) el.textContent = recordingTiming(r);
+    updateTile(r.cameraId);
+  }
+}
+
+function renderRecModeChip() {
+  const chip = $('#recModeChip');
+  const rec = state.serverSettings.recording;
+  const live = state.recordings.filter((r) => r.status === 'recording').length;
+  chip.dataset.mode = rec.mode;
+  chip.classList.toggle('active-rec', live > 0);
+  chip.querySelector('.rec-mode-text').textContent = rec.mode === 'auto'
+    ? `Auto recording · ${rec.durationMinutes} min${live ? ` · ${live} active` : ''}`
+    : `Manual recording${live ? ` · ${live} active` : ''}`;
+  chip.title = rec.mode === 'auto'
+    ? 'Cameras record automatically when a person or fire is detected. Click to change.'
+    : 'Recording starts only when an operator presses Record on a camera. Click to change.';
+}
+
+function renderRecordingState() {
+  renderRecordings();
+  renderRecModeChip();
+  renderEvents();
+  updateAllTiles();
+}
+
+function openPlayer(rec) {
+  const dialog = $('#playerDialog');
+  const video = $('#playerVideo');
+  $('#playerTitle').textContent = rec.cameraName;
+  $('#playerMeta').textContent = `${TRIGGER_LABEL[rec.trigger]} · ${formatDateTime(rec.startedAt)} · ${recordingTiming(rec)} · ${formatBytes(rec.size)}`;
+  $('#playerDownload').href = `/api/recordings/${encodeURIComponent(rec.id)}/download`;
+  video.src = `/media/recordings/${encodeURIComponent(rec.file)}`;
+  dialog.showModal();
+  video.play().catch(() => {});
+}
+
+$('#playerDialog').addEventListener('close', () => {
+  const video = $('#playerVideo');
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+});
+
+$('#recordingList').addEventListener('click', async (event) => {
+  const btn = event.target.closest('[data-rec-action]');
+  if (!btn) return;
+  const rec = state.recordings.find((r) => r.id === btn.closest('.recording').dataset.id);
+  if (!rec) return;
+  const action = btn.dataset.recAction;
+  try {
+    if (action === 'play') {
+      openPlayer(rec);
+    } else if (action === 'stop') {
+      btn.disabled = true;
+      await api.stopRecording(rec.id);
+      toast('Recording stopped and saved.', 'success');
+    } else if (action === 'delete') {
+      const ok = await confirmDialog({
+        title: 'Delete recording',
+        text: `Permanently delete the recording from "${rec.cameraName}" (${formatDateTime(rec.startedAt)})? This cannot be undone.`,
+        confirmLabel: 'Delete Recording',
+      });
+      if (!ok) return;
+      await api.deleteRecording(rec.id);
+      state.recordings = state.recordings.filter((r) => r.id !== rec.id);
+      renderRecordingState();
+      toast('Recording deleted.', 'success');
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+function showPanelTab(name) {
+  document.querySelectorAll('.panel-tab').forEach((tab) => {
+    const on = tab.dataset.tab === name;
+    tab.classList.toggle('active', on);
+    tab.setAttribute('aria-selected', String(on));
+  });
+  document.querySelectorAll('.tab-pane').forEach((pane) => {
+    pane.hidden = pane.dataset.pane !== name;
+  });
+}
+document.querySelector('.panel-tabs').addEventListener('click', (event) => {
+  const tab = event.target.closest('.panel-tab');
+  if (tab) showPanelTab(tab.dataset.tab);
+});
 
 // ---------------------------------------------------------------------------
 // View logic
@@ -395,6 +645,7 @@ function tileInfo(id) {
     isActive: state.activeId === id,
     isFocused: state.focusedId === id,
     hasFrame: Boolean(frames.get(id)?.bitmap),
+    recording: activeRecording(id),
   };
 }
 
@@ -462,10 +713,24 @@ function renderEvents() {
             <span>${Math.round(e.peak * 100)}%</span>
             <span class="event-state ${stateClass}">${stateLabel}</span>
           </div>
-          ${active && !e.acknowledged ? `<button class="btn btn-secondary btn-sm event-ack" type="button" data-ack="${e.cameraId}">Acknowledge</button>` : ''}
+          ${eventActions(e, active)}
         </div>
       </li>`;
   }).join('');
+}
+
+function eventActions(e, active) {
+  const rec = e.recordingId && state.recordings.find((r) => r.id === e.recordingId);
+  const buttons = [];
+  if (active && !e.acknowledged) {
+    buttons.push(`<button class="btn btn-secondary btn-sm" type="button" data-ack="${e.cameraId}">Acknowledge</button>`);
+  }
+  if (rec && rec.status === 'recording') {
+    buttons.push('<span class="tag tag-live event-rec">Recording</span>');
+  } else if (rec && (rec.status === 'completed' || rec.status === 'interrupted')) {
+    buttons.push(`<button class="btn btn-ghost btn-sm" type="button" data-play="${rec.id}">${icon('play')}Play recording</button>`);
+  }
+  return buttons.length ? `<div class="recording-actions">${buttons.join('')}</div>` : '';
 }
 
 function selectAll(on) {
@@ -606,6 +871,7 @@ function syncSettingsOutputs() {
   $('#o-personThreshold').textContent = `${f.personThreshold.value}%`;
   $('#o-volume').textContent = `${f.volume.value}%`;
   $('#o-analysisRate').textContent = `${f.analysisRate.value} / s`;
+  settingsForm.querySelector('.auto-only').classList.toggle('disabled', f.recMode.value !== 'auto');
 }
 
 function openSettings() {
@@ -616,14 +882,45 @@ function openSettings() {
   f.holdSeconds.value = settings.holdSeconds;
   f.volume.value = settings.volume;
   f.repeatAlarm.checked = settings.repeatAlarm;
+  const rec = state.serverSettings.recording;
+  f.recMode.value = rec.mode;
+  f.recDuration.value = rec.durationMinutes;
+  f.recPerson.checked = rec.triggerPerson;
+  f.recFire.checked = rec.triggerFire;
+  f.retentionDays.value = rec.retentionDays;
   syncSettingsOutputs();
   settingsDialog.showModal();
 }
 
 settingsForm.addEventListener('input', syncSettingsOutputs);
-settingsForm.addEventListener('submit', (event) => {
+settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   const f = settingsForm.elements;
+
+  // Recording settings are stored on the server and shared by every console.
+  const duration = Number(f.recDuration.value);
+  if (!Number.isInteger(duration) || duration < 1 || duration > 60) {
+    toast('Recording length must be a whole number of minutes between 1 and 60.', 'error');
+    f.recDuration.focus();
+    return;
+  }
+  try {
+    const { settings: saved } = await api.updateSettings({
+      recording: {
+        mode: f.recMode.value,
+        durationMinutes: duration,
+        triggerPerson: f.recPerson.checked,
+        triggerFire: f.recFire.checked,
+        retentionDays: Number(f.retentionDays.value || 0),
+      },
+    });
+    state.serverSettings = saved;
+    renderRecordingState();
+  } catch (err) {
+    toast(err.message, 'error');
+    return;
+  }
+
   settings.personThreshold = Number(f.personThreshold.value);
   settings.fireSensitivity = f.fireSensitivity.value;
   settings.analysisRate = Number(f.analysisRate.value);
@@ -651,6 +948,8 @@ initDialogs();
 
 $('#btnAddCamera').addEventListener('click', () => openCameraDialog());
 $('#btnSettings').addEventListener('click', openSettings);
+$('#recModeChip').addEventListener('click', openSettings);
+$('#btnRecSettings').addEventListener('click', openSettings);
 els.btnExitFocus.addEventListener('click', () => {
   state.focusedId = null;
   renderAll();
@@ -712,6 +1011,12 @@ els.deviceList.addEventListener('dblclick', (event) => {
 });
 
 els.eventList.addEventListener('click', (event) => {
+  const playBtn = event.target.closest('[data-play]');
+  if (playBtn) {
+    const rec = state.recordings.find((r) => r.id === playBtn.dataset.play);
+    if (rec) openPlayer(rec);
+    return;
+  }
   const ackBtn = event.target.closest('[data-ack]');
   if (ackBtn) {
     acknowledge(ackBtn.dataset.ack);
@@ -780,6 +1085,8 @@ function tick() {
   });
   alerts.tick();
   alarmTick();
+  autoRecordTick();
+  updateLiveRecordingTimes();
 }
 
 renderMute();
@@ -790,5 +1097,12 @@ setInterval(tick, 1000);
 api.listCameras()
   .then(({ cameras }) => setCameras(cameras))
   .catch((err) => toast(err.message, 'error', 6000));
+Promise.all([api.getSettings(), api.listRecordings()])
+  .then(([{ settings: serverSettings }, { recordings }]) => {
+    state.serverSettings = serverSettings;
+    state.recordings = recordings;
+    renderRecordingState();
+  })
+  .catch(() => {});
 live.connect();
 engine.start();

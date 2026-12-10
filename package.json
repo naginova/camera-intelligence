@@ -10,14 +10,14 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/janey518/camera-intelligence.git"
+    "url": "git+https://github.com/naginova/camera-intelligence.git"
   },
   "license": "UNLICENSED",
   "type": "module",
   "bugs": {
-    "url": "https://github.com/janey518/camera-intelligence/issues"
+    "url": "https://github.com/naginova/camera-intelligence/issues"
   },
-  "homepage": "https://github.com/janey518/camera-intelligence#readme",
+  "homepage": "https://github.com/naginova/camera-intelligence#readme",
   "dependencies": {
     "@tensorflow-models/coco-ssd": "^2.2.3",
     "@tensorflow/tfjs": "^4.22.0",

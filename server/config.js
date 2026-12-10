@@ -13,6 +13,8 @@ export const config = {
   rootDir,
   publicDir: path.join(rootDir, 'public'),
   dataDir: process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(rootDir, 'data'),
+  // Where MP4 recordings are saved. Defaults to <dataDir>/recordings.
+  recordingsDir: process.env.RECORDINGS_DIR ? path.resolve(process.env.RECORDINGS_DIR) : null,
 
   // Bind to localhost by default. Set HOST=0.0.0.0 to expose the console on your LAN.
   host: process.env.HOST || '127.0.0.1',

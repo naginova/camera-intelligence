@@ -1,6 +1,6 @@
 # Camera Intelligence
 
-A multi-camera monitoring console for IP cameras over **RTSP**, with real-time **person detection** and **fire detection**, on-screen region marking, and audible alarms.
+A multi-camera monitoring console for IP cameras over **RTSP**, with real-time **person detection** and **fire detection**, on-screen region marking, audible alarms and **event video recording**.
 
 ## Features
 
@@ -17,6 +17,11 @@ A multi-camera monitoring console for IP cameras over **RTSP**, with real-time *
   - A synthesized alarm sounds: a siren for fire, a chime for a person. It repeats until the alert is acknowledged.
   - Each alert is added to the alert log with a snapshot.
   - A desktop notification appears when the console tab is in the background.
+- **Video recording:**
+  - **Automatic mode:** when a person or fire is detected, the camera records an MP4 clip for the configured length (default 5 minutes). If the alert is still active when the clip ends, a new clip starts.
+  - **Manual mode:** recording starts only when an operator presses the **Record** button on a camera tile. In either mode, an operator can start a manual recording at any time and stop it early.
+  - The **Recordings** tab lists every clip with its camera, trigger, time, length and size. You can play, download or delete clips there, and alert log entries link to their recording.
+  - Recordings copy the camera's original video without re-encoding, so they keep full quality at little CPU cost. Old recordings are deleted automatically after the retention period.
 - **Resilient streaming.** Streams reconnect automatically with backoff. The stall watchdog restarts frozen streams. Connection errors are shown in plain language, for example "Authentication failed" or "Connection timed out".
 
 ## Requirements
@@ -74,6 +79,12 @@ Open **Settings** (the gear icon) to adjust:
 - **Analysis rate per camera:** how many frames per second are analysed for each camera.
 - **Clear alert after:** how many seconds without a detection before an alert clears.
 - **Alarm volume** and **Repeat alarm until acknowledged**.
+- **Recording mode:** Automatic or Manual.
+- **Recording length (minutes):** 1–60, default 5.
+- **Automatically record on:** person detection, fire detection, or both.
+- **Keep recordings for (days):** default 30; 0 keeps recordings indefinitely.
+
+Recording settings are stored on the server, so every open console shares them. Detection and alarm settings are stored per browser. The **Auto recording / Manual recording** indicator in the toolbar shows the current mode; click it to change the settings.
 
 Use the speaker icon in the top bar to mute alarm sound. Visual alerts continue while sound is muted.
 
@@ -85,7 +96,8 @@ Set these environment variables before `npm start`:
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP port. |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` to allow access from other machines on your network. |
-| `DATA_DIR` | `./data` | Where `cameras.json` is stored. |
+| `DATA_DIR` | `./data` | Where `cameras.json` and `settings.json` are stored. |
+| `RECORDINGS_DIR` | `<DATA_DIR>/recordings` | Where MP4 recordings are saved. |
 | `FFMPEG_PATH` | bundled | Path to a system ffmpeg build. |
 | `STREAM_WIDTH` | `960` | Width in pixels that frames are scaled to. |
 | `STREAM_JPEG_QUALITY` | `6` | Frame quality, from 2 (best) to 31 (smallest). |
@@ -97,20 +109,23 @@ Set these environment variables before `npm start`:
 
 ```
 IP cameras ──RTSP──▶ ffmpeg (one per camera) ──JPEG frames──▶ Node.js server
-                                                                 │  REST API  (/api/cameras)
-                                                                 │  WebSocket (/ws): frames + status
+                                                                 │  REST API  (/api/cameras, /api/recordings, /api/settings)
+                                                                 │  WebSocket (/ws): frames + status + recording updates
                                                                  ▼
                                   Browser console: live grid, person/fire analysis, alarms, alert log
 ```
 
-- `server/`: Express API, camera storage (`data/cameras.json`) and the ffmpeg stream manager.
+- `server/`: Express API, camera and settings storage, the ffmpeg stream manager, and the recorder. The recorder runs a separate ffmpeg process for each recording and writes fragmented MP4, so files stay playable even if the server stops abruptly.
 - `public/js/detection/`: person detector (COCO-SSD), fire detector (colour, flicker and persistence) and the analysis scheduler.
 - `public/js/`: grid rendering, alert tracking, alarm sound and the UI controller.
 
 ## Limitations
 
 - Analysis runs **in the browser**, so alerts are raised only while at least one console window is open.
+- Automatic recording is triggered by detections in the browser, so it also needs a console window open. Recording itself runs on the server.
+- A recording starts when the alert is raised. There is no pre-event buffer, so the second or two before detection is not included.
+- Each recording opens a second RTSP connection to the camera. Most cameras allow several connections, but check your camera's limit.
+- Recordings keep the camera's codec. H.264 plays in any browser. H.265 (HEVC) clips may not play in the browser, so download them and open them in VLC.
 - The alert log is kept in memory and clears when the page reloads.
 - Fire detection is a computer-vision heuristic. It can miss smoke-only fires and may react to fire-like scenes such as fireplaces or flickering orange light. It complements a certified fire alarm system and **must not replace one**.
 - Person detection needs the model files. Without `npm run fetch-model`, the console downloads them from Google's CDN on first load, so it needs internet access at that point.
-"# camera-intelligence" 

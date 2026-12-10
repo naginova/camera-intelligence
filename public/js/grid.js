@@ -18,8 +18,10 @@ class Tile {
         <span class="status-dot"></span>
         <span class="tile-name"></span>
         <span class="tile-badges"></span>
+        <span class="tile-rec" hidden><span class="rec-dot"></span><span class="tile-rec-time">REC</span></span>
         <span class="tile-fps"></span>
-        <button class="tile-expand" type="button" title="Single view">${icon('expand')}</button>
+        <button class="tile-btn tile-record" type="button" title="Start recording">${icon('record')}</button>
+        <button class="tile-btn tile-expand" type="button" title="Single view">${icon('expand')}</button>
       </div>
       <div class="tile-footer"><span class="tile-host"></span><span class="tile-time"></span></div>
       <div class="tile-alert">
@@ -37,6 +39,9 @@ class Tile {
       badges: this.el.querySelector('.tile-badges'),
       fps: this.el.querySelector('.tile-fps'),
       expand: this.el.querySelector('.tile-expand'),
+      record: this.el.querySelector('.tile-record'),
+      rec: this.el.querySelector('.tile-rec'),
+      recTime: this.el.querySelector('.tile-rec-time'),
       host: this.el.querySelector('.tile-host'),
       time: this.el.querySelector('.tile-time'),
       alert: this.el.querySelector('.tile-alert'),
@@ -56,6 +61,11 @@ class Tile {
       e.stopPropagation();
       grid.handlers.onToggleFocus(id);
     });
+    this.refs.record.addEventListener('click', (e) => {
+      e.stopPropagation();
+      grid.handlers.onToggleRecord(id);
+    });
+    this.refs.record.addEventListener('dblclick', (e) => e.stopPropagation());
     this.refs.ack.addEventListener('click', (e) => {
       e.stopPropagation();
       grid.handlers.onAcknowledge(id);
@@ -63,7 +73,7 @@ class Tile {
     this.refs.alert.addEventListener('dblclick', (e) => e.stopPropagation());
   }
 
-  update(camera, { activeTracks, isActive, isFocused, hasFrame }) {
+  update(camera, { activeTracks, isActive, isFocused, hasFrame, recording }) {
     const state = camera.enabled ? camera.status?.state || 'connecting' : 'disabled';
     this.refs.name.textContent = camera.name;
     this.refs.dot.dataset.state = state;
@@ -75,6 +85,24 @@ class Tile {
       this.refs.expand.title = isFocused ? 'Return to grid' : 'Single view';
     }
     this.el.classList.toggle('active', isActive);
+
+    // Recording indicator and button
+    const isRecording = Boolean(recording);
+    this.el.classList.toggle('recording', isRecording);
+    this.refs.rec.hidden = !isRecording;
+    if (isRecording) {
+      const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(recording.startedAt)) / 1000));
+      const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
+      const ss = String(elapsed % 60).padStart(2, '0');
+      this.refs.recTime.textContent = `REC ${mm}:${ss}`;
+      this.refs.rec.title = `Recording (${recording.trigger === 'manual' ? 'manual' : `${recording.trigger} detected`})`;
+    }
+    if (this.recordingShown !== isRecording) {
+      this.recordingShown = isRecording;
+      this.refs.record.innerHTML = icon(isRecording ? 'stop' : 'record');
+      this.refs.record.title = isRecording ? 'Stop recording' : 'Start recording';
+    }
+    this.refs.record.disabled = !camera.enabled;
 
     const firing = activeTracks.some((t) => t.type === 'fire');
     const personActive = activeTracks.some((t) => t.type === 'person');

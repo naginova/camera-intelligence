@@ -13,7 +13,7 @@ const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
  * Translates ffmpeg stderr output into an operator-friendly message.
  * @param {string[]} lines recent stderr lines, oldest first
  */
-function describeFfmpegError(lines) {
+export function describeFfmpegError(lines) {
   if (!lines.length) return 'Stream unavailable.';
   const text = lines.join('\n').toLowerCase();
   if (text.includes('401') || text.includes('unauthorized')) return 'Authentication failed. Check username and password.';
